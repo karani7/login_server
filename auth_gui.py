@@ -20,11 +20,15 @@ Run with:
 
 import tkinter as tk
 from tkinter import ttk, messagebox
+import threading
+import time
 
 import auth_server
-from auth_server import LoginServer, AuthError
+from auth_server import LoginServer, AuthError, SESSION_TTL_SECONDS, IDLE_TIMEOUT_SECONDS
 import mfa_otp
 import database as db
+import password_strength as pw_strength
+import hash_comparison as hc
 
 
 class AuthGUI(tk.Tk):
@@ -49,11 +53,45 @@ class AuthGUI(tk.Tk):
         container.grid_columnconfigure(0, weight=1)
 
         self.frames = {}
-        for F in (LoginFrame, RegisterFrame, DashboardFrame):
+        for F in (LoginFrame, RegisterFrame, DashboardFrame, HashComparisonFrame):
             frame = F(container, self)
             self.frames[F.__name__] = frame
             frame.grid(row=0, column=0, sticky="nsew")
 
+        self.show_frame("LoginFrame")
+
+        # Periodic session health check (every 2 seconds)
+        self.session_check_interval_ms = 2000
+        self.after(self.session_check_interval_ms, self._check_session_health)
+
+    def _check_session_health(self):
+        """Periodically check session expiry WITHOUT touching (resetting) idle timer.
+        Uses direct timestamp comparison to avoid interfering with idle timeout."""
+        if self.current_token is not None:
+            session = self.server.sessions.get(self.current_token)
+            if session is not None:
+                now = time.time()
+                ttl_remaining = SESSION_TTL_SECONDS - (now - session["issued_at"])
+                idle_remaining = IDLE_TIMEOUT_SECONDS - (now - session["last_activity"])
+
+                if ttl_remaining <= 0:
+                    self._force_logout("Session expired (absolute TTL of "
+                                       f"{SESSION_TTL_SECONDS}s exceeded).")
+                elif idle_remaining <= 0:
+                    self._force_logout("Session expired (idle timeout of "
+                                       f"{IDLE_TIMEOUT_SECONDS}s exceeded).")
+            else:
+                # Token is missing from server store (e.g. manual logout elsewhere)
+                self._force_logout("Session invalid — please log in again.")
+        self.after(self.session_check_interval_ms, self._check_session_health)
+
+    def _force_logout(self, reason: str):
+        """Log the user out and return to the login screen with a message."""
+        self.server.logout(self.current_token)
+        self.current_token = None
+        self.current_username = None
+        self.current_role = None
+        messagebox.showwarning("Session Expired", reason)
         self.show_frame("LoginFrame")
 
     def show_frame(self, name: str):
@@ -97,6 +135,8 @@ class LoginFrame(tk.Frame):
         tk.Label(self, text="Demo utility", font=("Helvetica", 10, "italic"), fg="gray").pack()
         tk.Button(self, text="Reset Database (wipes all users/logs)",
                   command=self.reset_database, fg="darkred").pack(pady=5)
+        tk.Button(self, text="Hash Comparison Demo (SHA256 vs bcrypt)",
+                  command=lambda: app.show_frame("HashComparisonFrame")).pack(pady=2)
 
     def on_show(self):
         self.status_label.config(text="")
@@ -144,6 +184,13 @@ class RegisterFrame(tk.Frame):
         super().__init__(parent)
         self.app = app
 
+        # Register custom styles for the strength bar
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("WEAK.Horizontal.TProgressbar", background="red")
+        style.configure("MEDIUM.Horizontal.TProgressbar", background="orange")
+        style.configure("STRONG.Horizontal.TProgressbar", background="green")
+
         tk.Label(self, text="Register New Account", font=("Helvetica", 18, "bold")).pack(pady=(30, 10))
 
         form = tk.Frame(self)
@@ -156,13 +203,20 @@ class RegisterFrame(tk.Frame):
         tk.Label(form, text="Password:").grid(row=1, column=0, sticky="e", padx=5, pady=5)
         self.password_var = tk.StringVar()
         tk.Entry(form, textvariable=self.password_var, show="*", width=28).grid(row=1, column=1, pady=5)
+        self.password_var.trace_add("write", self._update_strength_indicator)
 
-        tk.Label(form, text="Role:").grid(row=2, column=0, sticky="e", padx=5, pady=5)
+        # Password strength indicator
+        self.strength_bar = ttk.Progressbar(form, length=180, mode="determinate", value=0)
+        self.strength_bar.grid(row=2, column=1, pady=(0, 2), sticky="w")
+        self.strength_label = tk.Label(form, text="", font=("Helvetica", 8))
+        self.strength_label.grid(row=3, column=1, sticky="w", padx=(5, 0))
+
+        tk.Label(form, text="Role:").grid(row=4, column=0, sticky="e", padx=5, pady=5)
         self.role_var = tk.StringVar(value="student")
         ttk.Combobox(
             form, textvariable=self.role_var, values=["student", "lecturer", "admin"],
             state="readonly", width=25,
-        ).grid(row=2, column=1, pady=5)
+        ).grid(row=4, column=1, pady=5)
 
         self.mfa_var = tk.BooleanVar(value=False)
         tk.Checkbutton(self, text="Enable Multi-Factor Authentication (TOTP)",
@@ -181,6 +235,38 @@ class RegisterFrame(tk.Frame):
         self.password_var.set("")
         self.role_var.set("student")
         self.mfa_var.set(False)
+        self.strength_bar["value"] = 0
+        self.strength_label.config(text="")
+
+    def _update_strength_indicator(self, *_):
+        password = self.password_var.get()
+        if not password:
+            self.strength_bar["value"] = 0
+            self.strength_bar["style"] = ""
+            self.strength_label.config(text="")
+            return
+
+        analysis = pw_strength.analyze(password)
+        bits = analysis["entropy_bits"]
+        crack_time = analysis["estimated_crack_time"]
+        strength = analysis["strength"]
+
+        # Map entropy to a 0-100 bar value (capped at 60 bits = full bar)
+        bar_val = min(100, int(bits / 60 * 100))
+
+        if strength == "WEAK":
+            color = "red"
+            text = f"WEAK  ({bits} bits — {crack_time})"
+        elif strength == "MEDIUM":
+            color = "orange"
+            text = f"MEDIUM  ({bits} bits — {crack_time})"
+        else:
+            color = "green"
+            text = f"STRONG  ({bits} bits — {crack_time})"
+
+        self.strength_bar["value"] = bar_val
+        self.strength_bar["style"] = f"{strength}.Horizontal.TProgressbar"
+        self.strength_label.config(text=text, fg=color)
 
     def do_register(self):
         username = self.username_var.get().strip()
@@ -223,7 +309,11 @@ class DashboardFrame(tk.Frame):
         self.welcome_label.pack(pady=(20, 5))
 
         self.role_label = tk.Label(self, text="", font=("Helvetica", 11), fg="gray")
-        self.role_label.pack(pady=(0, 15))
+        self.role_label.pack(pady=(0, 5))
+
+        self.session_timer_label = tk.Label(self, text="", font=("Helvetica", 9), fg="blue")
+        self.session_timer_label.pack(pady=(0, 15))
+        self._timer_job = None
 
         tk.Label(self, text="Test a permission check:", font=("Helvetica", 12, "bold")).pack()
 
@@ -265,6 +355,58 @@ class DashboardFrame(tk.Frame):
         )
         self.result_label.config(text="")
 
+        # Start session countdown timer
+        self._update_session_timer()
+
+    def _update_session_timer(self):
+        """Update the session expiry / idle countdown display every second."""
+        # Cancel any pending update
+        if self._timer_job is not None:
+            self.after_cancel(self._timer_job)
+            self._timer_job = None
+
+        token = self.app.current_token
+        if token is None:
+            self.session_timer_label.config(text="")
+            return
+
+        session = self.app.server.sessions.get(token)
+        if session is None:
+            self.session_timer_label.config(text="Session invalid — please re-login", fg="red")
+            return
+
+        now = time.time()
+        issued_at = session["issued_at"]
+        last_activity = session["last_activity"]
+
+        ttl_remaining = SESSION_TTL_SECONDS - (now - issued_at)
+        idle_remaining = IDLE_TIMEOUT_SECONDS - (now - last_activity)
+
+        if ttl_remaining <= 0:
+            # Session expired — will be caught by the health check shortly
+            self.session_timer_label.config(
+                text="Session expired — auto-logging out...", fg="red"
+            )
+            return
+
+        if idle_remaining <= 0:
+            self.session_timer_label.config(
+                text="Idle timeout reached — auto-logging out...", fg="red"
+            )
+            return
+
+        # Format times nicely
+        ttl_m, ttl_s = divmod(int(ttl_remaining), 60)
+        idle_s = int(idle_remaining)
+
+        self.session_timer_label.config(
+            text=f"Session expires in {ttl_m}m {ttl_s}s  |  Idle timeout in {idle_s}s",
+            fg="blue" if idle_remaining > 10 else "orange",
+        )
+
+        # Re-schedule this method every 1 second
+        self._timer_job = self.after(1000, self._update_session_timer)
+
     def check_permission(self):
         action = self.action_var.get()
         is_owner = self.owner_var.get()
@@ -296,11 +438,159 @@ class DashboardFrame(tk.Frame):
             ))
 
     def do_logout(self):
+        # Cancel timer before switching frames
+        if self._timer_job is not None:
+            self.after_cancel(self._timer_job)
+            self._timer_job = None
         self.app.server.logout(self.app.current_token)
         self.app.current_token = None
         self.app.current_username = None
         self.app.current_role = None
         self.app.show_frame("LoginFrame")
+
+
+class HashComparisonFrame(tk.Frame):
+    def __init__(self, parent, app: AuthGUI):
+        super().__init__(parent)
+        self.app = app
+
+        tk.Label(self, text="Password Hash Comparison", font=("Helvetica", 18, "bold")).pack(pady=(30, 10))
+        tk.Label(self, text="SHA-256 (fast, unsalted, deterministic) vs bcrypt (slow, salted, tunable)",
+                 font=("Helvetica", 10), fg="gray").pack(pady=(0, 10))
+
+        # Password input
+        input_frame = tk.Frame(self)
+        input_frame.pack(pady=10)
+
+        tk.Label(input_frame, text="Enter password:", font=("Helvetica", 11)).grid(row=0, column=0, padx=5, sticky="e")
+        self.password_var = tk.StringVar(value="MySecureP@ssw0rd!")
+        tk.Entry(input_frame, textvariable=self.password_var, width=36, font=("Courier", 10)).grid(row=0, column=1, padx=5)
+
+        tk.Button(self, text="Compare Now", command=self.run_comparison, width=20).pack(pady=10)
+
+        # Results area
+        results_frame = tk.Frame(self)
+        results_frame.pack(fill="x", padx=20, pady=10)
+
+        # SHA-256 section
+        sha_frame = tk.LabelFrame(results_frame, text="SHA-256", font=("Helvetica", 11, "bold"))
+        sha_frame.pack(fill="x", pady=5)
+
+        self.sha_hash_var = tk.StringVar(value="—")
+        tk.Label(sha_frame, text="Hash:", font=("Helvetica", 9, "bold")).grid(row=0, column=0, sticky="ne", padx=5, pady=2)
+        tk.Label(sha_frame, textvariable=self.sha_hash_var, font=("Courier", 8), wraplength=420, justify="left").grid(
+            row=0, column=1, sticky="w", padx=5, pady=2)
+
+        tk.Label(sha_frame, text="Time:", font=("Helvetica", 9, "bold")).grid(row=1, column=0, sticky="e", padx=5, pady=2)
+        self.sha_time_var = tk.StringVar(value="—")
+        tk.Label(sha_frame, textvariable=self.sha_time_var, font=("Courier", 10)).grid(row=1, column=1, sticky="w", padx=5, pady=2)
+
+        self.sha_bar = ttk.Progressbar(sha_frame, length=300, mode="determinate", value=0)
+        self.sha_bar.grid(row=2, column=1, sticky="w", padx=5, pady=(0, 5))
+
+        # bcrypt section
+        bcrypt_frame = tk.LabelFrame(results_frame, text="bcrypt (cost=12)", font=("Helvetica", 11, "bold"))
+        bcrypt_frame.pack(fill="x", pady=5)
+
+        self.bcrypt_hash_var = tk.StringVar(value="—")
+        tk.Label(bcrypt_frame, text="Hash:", font=("Helvetica", 9, "bold")).grid(row=0, column=0, sticky="ne", padx=5, pady=2)
+        tk.Label(bcrypt_frame, textvariable=self.bcrypt_hash_var, font=("Courier", 8), wraplength=420, justify="left").grid(
+            row=0, column=1, sticky="w", padx=5, pady=2)
+
+        tk.Label(bcrypt_frame, text="Time:", font=("Helvetica", 9, "bold")).grid(row=1, column=0, sticky="e", padx=5, pady=2)
+        self.bcrypt_time_var = tk.StringVar(value="—")
+        tk.Label(bcrypt_frame, textvariable=self.bcrypt_time_var, font=("Courier", 10)).grid(row=1, column=1, sticky="w", padx=5, pady=2)
+
+        self.bcrypt_bar = ttk.Progressbar(bcrypt_frame, length=300, mode="determinate", value=0)
+        self.bcrypt_bar.grid(row=2, column=1, sticky="w", padx=5, pady=(0, 5))
+
+        # Speed ratio
+        self.speed_ratio_var = tk.StringVar(value="")
+        tk.Label(self, textvariable=self.speed_ratio_var, font=("Helvetica", 11, "bold")).pack(pady=(5, 10))
+
+        # Status / Back
+        self.status_label = tk.Label(self, text="", fg="gray", font=("Helvetica", 10))
+        self.status_label.pack()
+
+        tk.Button(self, text="Back to Login", width=20,
+                  command=lambda: app.show_frame("LoginFrame")).pack(pady=10)
+
+    def on_show(self):
+        self.password_var.set("MySecureP@ssw0rd!")
+        self.sha_hash_var.set("—")
+        self.sha_time_var.set("—")
+        self.bcrypt_hash_var.set("—")
+        self.bcrypt_time_var.set("—")
+        self.speed_ratio_var.set("")
+        self.sha_bar["value"] = 0
+        self.bcrypt_bar["value"] = 0
+        self.status_label.config(text="")
+
+    def run_comparison(self):
+        password = self.password_var.get()
+        if not password:
+            self.status_label.config(text="Please enter a password.", fg="red")
+            return
+
+        # Reset outputs
+        self.sha_hash_var.set("Hashing...")
+        self.sha_time_var.set("")
+        self.bcrypt_hash_var.set("Hashing...")
+        self.bcrypt_time_var.set("")
+        self.speed_ratio_var.set("")
+        self.sha_bar["value"] = 0
+        self.bcrypt_bar["value"] = 0
+        self.status_label.config(text="Running comparison...", fg="blue")
+
+        # Run in thread so UI stays responsive during bcrypt's slow hashing
+        threading.Thread(target=self._do_comparison, args=(password,), daemon=True).start()
+
+    def _do_comparison(self, password: str):
+        try:
+            # SHA-256 timing
+            t0 = time.perf_counter()
+            sha_hash = hc.store_sha256(password)
+            sha_elapsed = (time.perf_counter() - t0) * 1000  # ms
+
+            # bcrypt timing
+            t0 = time.perf_counter()
+            bcrypt_hash = hc.store_bcrypt(password, cost=12)
+            bcrypt_elapsed = (time.perf_counter() - t0) * 1000  # ms
+
+            # Speed ratio
+            if sha_elapsed > 0:
+                ratio = bcrypt_elapsed / sha_elapsed
+            else:
+                ratio = float("inf")
+
+            # Update UI on main thread
+            self.after(0, self._display_results, sha_hash, sha_elapsed, bcrypt_hash, bcrypt_elapsed, ratio)
+        except Exception as e:
+            self.after(0, lambda: self.status_label.config(text=f"Error: {e}", fg="red"))
+
+    def _display_results(self, sha_hash: str, sha_ms: float, bcrypt_hash: str, bcrypt_ms: float, ratio: float):
+        self.sha_hash_var.set(sha_hash)
+        self.sha_time_var.set(f"{sha_ms:.4f} ms")
+
+        self.bcrypt_hash_var.set(bcrypt_hash)
+        self.bcrypt_time_var.set(f"{bcrypt_ms:.2f} ms")
+
+        # Progress bars: map times to 0-100 scale
+        # SHA-256 is very fast, so scale it relative to bcrypt
+        max_time = max(sha_ms, bcrypt_ms)
+        sha_val = min(100, sha_ms / max_time * 100)
+        bcrypt_val = min(100, bcrypt_ms / max_time * 100)
+        self.sha_bar["value"] = sha_val
+        self.bcrypt_bar["value"] = bcrypt_val
+
+        # Speed ratio display
+        if ratio == float("inf"):
+            ratio_str = "∞ (SHA-256 was effectively instant)"
+        else:
+            ratio_str = f"bcrypt is ~{ratio:,.0f}x slower than SHA-256 for this password"
+        self.speed_ratio_var.set(ratio_str)
+
+        self.status_label.config(text="✔ Comparison complete", fg="green")
 
 
 def main():
